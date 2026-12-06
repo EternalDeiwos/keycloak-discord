@@ -1,3 +1,10 @@
+## [1.4.1](https://github.com/EternalDeiwos/keycloak-discord/compare/v1.4.0...v1.4.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* reduce Discord rate limits in the guild picker ([cf0b153](https://github.com/EternalDeiwos/keycloak-discord/commit/cf0b1536bf716ceaca1311b888e688dc6068e55c))
+
 # [1.4.0](https://github.com/iForged/keycloak-discord/compare/v1.3.1...v1.4.0) (2026-12-01)
 
 

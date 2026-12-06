@@ -10,7 +10,6 @@ import org.keycloak.authentication.AuthenticationFlowError;
 import org.keycloak.authentication.Authenticator;
 import org.keycloak.authentication.authenticators.broker.util.PostBrokerLoginConstants;
 import org.keycloak.authentication.authenticators.broker.util.SerializedBrokeredIdentityContext;
-import org.keycloak.broker.provider.UserAuthenticationIdentityProvider;
 import org.keycloak.models.AuthenticatorConfigModel;
 import org.keycloak.models.IdentityProviderModel;
 import org.keycloak.models.KeycloakSession;
@@ -21,9 +20,11 @@ import org.keycloak.util.JsonSerialization;
 import org.keycloak.vault.VaultStringSecret;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 /**
@@ -36,6 +37,7 @@ public class DiscordGuildPickerAuthenticator implements Authenticator {
     public static final String GUILD_NAME_NOTE = "discord.guild.name";
     static final String CANDIDATES_NOTE = "discord.guild.candidates";
     static final String FORM = "discord-select-guild.ftl";
+    static final Duration BOT_GUILDS_TTL = Duration.ofMinutes(1);
 
     private static final Logger log = Logger.getLogger(DiscordGuildPickerAuthenticator.class);
 
@@ -44,6 +46,15 @@ public class DiscordGuildPickerAuthenticator implements Authenticator {
      */
     public record Guild(String id, String name, String icon) {
     }
+
+    private record CachedGuilds(List<JsonNode> guilds, long expiresAt) {
+    }
+
+    /**
+     * The bot guild lists by bot token. All logins use the same bot token, so this keeps the bot
+     * out of the Discord rate limit. The factory holds one instance, thus one cache for each Keycloak node.
+     */
+    private final Map<String, CachedGuilds> botGuildCache = new ConcurrentHashMap<>();
 
     @Override
     public void authenticate(AuthenticationFlowContext context) {
@@ -67,17 +78,18 @@ public class DiscordGuildPickerAuthenticator implements Authenticator {
         }
 
         // The Discord provider uses the default marshaller, which stores String context data as is.
-        SerializedBrokeredIdentityContext.ContextDataEntry userToken =
-                brokered.getContextData().get(UserAuthenticationIdentityProvider.FEDERATED_ACCESS_TOKEN);
-        if (userToken == null) {
-            log.error("Discord guild picker: no Discord access token in the brokered context");
+        SerializedBrokeredIdentityContext.ContextDataEntry userGuilds =
+                brokered.getContextData().get(DiscordIdentityProvider.USER_GUILDS);
+        if (userGuilds == null) {
+            log.error("Discord guild picker: no Discord guild list in the brokered context");
             context.failure(AuthenticationFlowError.INTERNAL_ERROR);
             return;
         }
 
         List<Guild> candidates = candidates(
-                DiscordIdentityProvider.fetchGuilds(context.getSession(), "Bearer " + userToken.getData()),
-                DiscordIdentityProvider.fetchGuilds(context.getSession(), "Bot " + resolveSecret(context.getSession(), config.getBotToken())));
+                readJson(userGuilds.getData(), new TypeReference<List<JsonNode>>() {
+                }),
+                botGuilds(context.getSession(), resolveSecret(context.getSession(), config.getBotToken())));
 
         switch (candidates.size()) {
             case 0 -> {
@@ -132,6 +144,17 @@ public class DiscordGuildPickerAuthenticator implements Authenticator {
                 .toList();
     }
 
+    /**
+     * Returns the bot guild list from the cache, or fetches it if the cached list is older than {@link #BOT_GUILDS_TTL}.
+     * Concurrent logins wait for one fetch.
+     */
+    private List<JsonNode> botGuilds(KeycloakSession session, String botToken) {
+        return botGuildCache.compute(botToken, (token, cached) -> cached != null && cached.expiresAt() > System.currentTimeMillis()
+                ? cached
+                : new CachedGuilds(DiscordIdentityProvider.fetchGuilds(session, "Bot " + token),
+                        System.currentTimeMillis() + BOT_GUILDS_TTL.toMillis())).guilds();
+    }
+
     private static void select(AuthenticationFlowContext context, Guild guild) {
         AuthenticationSessionModel authSession = context.getAuthenticationSession();
         authSession.setUserSessionNote(GUILD_ID_NOTE, guild.id());
@@ -182,14 +205,15 @@ public class DiscordGuildPickerAuthenticator implements Authenticator {
 
     private static List<Guild> readCandidates(AuthenticationSessionModel authSession) {
         String note = authSession.getAuthNote(CANDIDATES_NOTE);
-        if (note == null) {
-            return List.of();
-        }
+        return note == null ? List.of() : readJson(note, new TypeReference<List<Guild>>() {
+        });
+    }
+
+    private static <T> T readJson(String json, TypeReference<T> type) {
         try {
-            return JsonSerialization.readValue(note, new TypeReference<List<Guild>>() {
-            });
+            return JsonSerialization.readValue(json, type);
         } catch (IOException e) {
-            throw new IllegalStateException("Could not read Discord guild candidates", e);
+            throw new IllegalStateException("Could not read Discord guild data", e);
         }
     }
 

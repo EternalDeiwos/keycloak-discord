@@ -13,7 +13,6 @@ import org.keycloak.authentication.AuthenticationFlowContext;
 import org.keycloak.authentication.AuthenticationFlowError;
 import org.keycloak.authentication.authenticators.broker.util.PostBrokerLoginConstants;
 import org.keycloak.authentication.authenticators.broker.util.SerializedBrokeredIdentityContext;
-import org.keycloak.broker.provider.UserAuthenticationIdentityProvider;
 import org.keycloak.forms.login.LoginFormsProvider;
 import org.keycloak.http.HttpRequest;
 import org.keycloak.models.AuthenticatorConfigModel;
@@ -49,7 +48,6 @@ import static org.mockito.Mockito.*;
 class DiscordGuildPickerAuthenticatorTest {
 
     static final String ALIAS = "discord";
-    static final String USER_TOKEN = "user-token";
     static final String BOT_TOKEN = "bot-token";
     static final String GUILD_A = "111111111111111111";
     static final String GUILD_B = "222222222222222222";
@@ -104,11 +102,7 @@ class DiscordGuildPickerAuthenticatorTest {
         when(form.createForm(anyString())).thenReturn(formResponse);
         when(form.createErrorPage(any())).thenReturn(formResponse);
 
-        SerializedBrokeredIdentityContext brokered = new SerializedBrokeredIdentityContext();
-        brokered.setIdentityProviderId(ALIAS);
-        brokered.getContextData().put(UserAuthenticationIdentityProvider.FEDERATED_ACCESS_TOKEN,
-                SerializedBrokeredIdentityContext.ContextDataEntry.create(String.class.getName(), USER_TOKEN));
-        authNotes.put(PostBrokerLoginConstants.PBL_BROKERED_IDENTITY_CONTEXT, JsonSerialization.writeValueAsString(brokered));
+        givenBrokeredContext(null);
 
         discord = mockStatic(DiscordIdentityProvider.class);
         discord.when(() -> DiscordIdentityProvider.cdnImageUrl(any(), any(), any())).thenCallRealMethod();
@@ -175,6 +169,24 @@ class DiscordGuildPickerAuthenticatorTest {
         authenticator.authenticate(context);
 
         verify(context).failure(AuthenticationFlowError.INTERNAL_ERROR);
+    }
+
+    @Test
+    void authenticate_withoutUserGuilds_shouldFail() {
+        authenticator.authenticate(context);
+
+        verify(context).failure(AuthenticationFlowError.INTERNAL_ERROR);
+        discord.verifyNoInteractions();
+    }
+
+    @Test
+    void authenticate_twice_shouldFetchBotGuildsOneTime() throws Exception {
+        givenGuilds(guilds(GUILD_A, GUILD_B), guilds(GUILD_A, GUILD_B));
+
+        authenticator.authenticate(context);
+        authenticator.authenticate(context);
+
+        discord.verify(() -> DiscordIdentityProvider.fetchGuilds(session, "Bot " + BOT_TOKEN));
     }
 
     @Test
@@ -269,9 +281,19 @@ class DiscordGuildPickerAuthenticatorTest {
         verify(context).failureChallenge(AuthenticationFlowError.INVALID_USER, formResponse);
     }
 
-    private void givenGuilds(List<JsonNode> userGuilds, List<JsonNode> botGuilds) {
-        discord.when(() -> DiscordIdentityProvider.fetchGuilds(session, "Bearer " + USER_TOKEN)).thenReturn(userGuilds);
+    private void givenGuilds(List<JsonNode> userGuilds, List<JsonNode> botGuilds) throws Exception {
+        givenBrokeredContext(mapper.writeValueAsString(userGuilds));
         discord.when(() -> DiscordIdentityProvider.fetchGuilds(session, "Bot " + BOT_TOKEN)).thenReturn(botGuilds);
+    }
+
+    private void givenBrokeredContext(String userGuilds) throws Exception {
+        SerializedBrokeredIdentityContext brokered = new SerializedBrokeredIdentityContext();
+        brokered.setIdentityProviderId(ALIAS);
+        if (userGuilds != null) {
+            brokered.getContextData().put(DiscordIdentityProvider.USER_GUILDS,
+                    SerializedBrokeredIdentityContext.ContextDataEntry.create(String.class.getName(), userGuilds));
+        }
+        authNotes.put(PostBrokerLoginConstants.PBL_BROKERED_IDENTITY_CONTEXT, JsonSerialization.writeValueAsString(brokered));
     }
 
     private void givenCandidatesShown() throws Exception {

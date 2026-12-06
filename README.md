@@ -63,6 +63,8 @@ Setup:
 Keycloak does not mask the bot token in the identity provider settings or in realm exports.
 Use a vault reference, e.g. `${vault.discord_bot_token}`, instead of the plain token.
 
+Each Keycloak node keeps the bot guild list for one minute, so a guild that the bot joins can take up to one minute to show.
+
 ### Custom themes
 
 The guild picker uses the login page `discord-select-guild.ftl` with these attributes:

@@ -40,6 +40,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 public class DiscordIdentityProvider
         extends AbstractOAuth2IdentityProvider<DiscordIdentityProviderConfig>
@@ -53,6 +54,12 @@ public class DiscordIdentityProvider
     public static final String GROUP_URL = "https://discord.com/api/users/@me/guilds";
     public static final String GUILD_MEMBER_URL = "https://discord.com/api/users/@me/guilds/%s/member";
     private static final int GUILDS_PAGE_SIZE = 200;
+    private static final double MAX_RETRY_AFTER_SECONDS = 5;
+    /**
+     * The brokered context data key of the user guild list, as a JSON array of objects with "id", "name" and "icon".
+     * Only set if the provider has a bot token.
+     */
+    public static final String USER_GUILDS = "discord.user.guilds";
     public static final String DEFAULT_SCOPE = "identify email";
     public static final String GUILDS_SCOPE = "guilds";
     public static final String ROLES_SCOPE = "guilds.members.read";
@@ -156,13 +163,16 @@ public class DiscordIdentityProvider
 
         ArrayNode groups = JsonNodeFactory.instance.arrayNode();
 
-        if (getConfig().hasAllowedGuilds()) {
-            Set<String> allowedGuilds = getConfig().getAllowedGuildsAsSet();
-            boolean allowed = fetchGuilds(session, "Bearer " + accessToken).stream()
-                    .map(guild -> getJsonProperty(guild, "id"))
-                    .anyMatch(allowedGuilds::contains);
+        // Fetch the user guild list only one time: the route has a small rate limit bucket.
+        List<JsonNode> userGuilds = getConfig().hasAllowedGuilds() || getConfig().hasBotToken()
+                ? fetchGuilds(session, "Bearer " + accessToken)
+                : null;
+        Set<String> userGuildIds = userGuilds == null ? null : userGuilds.stream()
+                .map(guild -> getJsonProperty(guild, "id"))
+                .collect(Collectors.toSet());
 
-            if (!allowed) {
+        if (getConfig().hasAllowedGuilds()) {
+            if (getConfig().getAllowedGuildsAsSet().stream().noneMatch(userGuildIds::contains)) {
                 throw new ErrorPageException(session, Response.Status.FORBIDDEN, Messages.INVALID_REQUESTER);
             }
         }
@@ -177,12 +187,14 @@ public class DiscordIdentityProvider
             }
 
             for (String guildId : mappedRoles.keySet()) {
+                if (userGuildIds != null && !userGuildIds.contains(guildId)) {
+                    continue;
+                }
                 Map<String, String> guildMap = mappedRoles.get(guildId);
 
                 try {
-                    JsonNode guildMember = SimpleHttp.doGet(String.format(GUILD_MEMBER_URL, guildId), session)
-                            .header("Authorization", "Bearer " + accessToken)
-                            .asJson();
+                    JsonNode guildMember = getJson(SimpleHttp.doGet(String.format(GUILD_MEMBER_URL, guildId), session)
+                            .header("Authorization", "Bearer " + accessToken));
 
                     log.info("Guild member response: " + guildMember.toPrettyString());
 
@@ -215,7 +227,16 @@ public class DiscordIdentityProvider
             log.info("Final discord-groups: " + groups.toPrettyString());
         }
 
-        return extractIdentityFromProfile(null, profile);
+        BrokeredIdentityContext user = extractIdentityFromProfile(null, profile);
+
+        if (getConfig().hasBotToken()) {
+            // The guild picker reads the list from the brokered context, so that it does not fetch it again.
+            ArrayNode storedGuilds = JsonNodeFactory.instance.arrayNode();
+            userGuilds.forEach(guild -> storedGuilds.add(((ObjectNode) guild).retain("id", "name", "icon")));
+            user.getContextData().put(USER_GUILDS, storedGuilds.toString());
+        }
+
+        return user;
     }
 
     /**
@@ -228,11 +249,10 @@ public class DiscordIdentityProvider
         String after = "0";
         try {
             while (true) {
-                JsonNode page = SimpleHttp.doGet(GROUP_URL, session)
+                JsonNode page = getJson(SimpleHttp.doGet(GROUP_URL, session)
                         .header("Authorization", authorization)
                         .param("limit", String.valueOf(GUILDS_PAGE_SIZE))
-                        .param("after", after)
-                        .asJson();
+                        .param("after", after));
                 if (page == null || !page.isArray()) {
                     throw new IdentityBrokerException("Unexpected guild list response from Discord: " + page);
                 }
@@ -244,6 +264,49 @@ public class DiscordIdentityProvider
             }
         } catch (IOException e) {
             throw new IdentityBrokerException("Could not obtain guild list from Discord.", e);
+        }
+    }
+
+    /**
+     * Sends the request and returns the JSON response. If Discord returns HTTP 429 with a Retry-After
+     * of at most {@link #MAX_RETRY_AFTER_SECONDS}, waits that time and sends the request one more time.
+     *
+     * @throws IdentityBrokerException if Discord rate limits the request
+     */
+    static JsonNode getJson(SimpleHttp request) throws IOException {
+        for (int attempt = 1; ; attempt++) {
+            double seconds;
+            try (SimpleHttp.Response response = request.asResponse()) {
+                if (response.getStatus() != 429) {
+                    return response.asJson();
+                }
+                String retryAfter = response.getFirstHeader("Retry-After");
+                seconds = parseSeconds(retryAfter);
+                if (attempt > 1 || seconds > MAX_RETRY_AFTER_SECONDS) {
+                    throw new IdentityBrokerException(String.format(
+                            "Discord rate limit on %s (scope: %s, retry after: %s s)",
+                            request.getUrl(), response.getFirstHeader("X-RateLimit-Scope"), retryAfter));
+                }
+                log.warnf("Discord rate limit on %s, retry after %s s", request.getUrl(), retryAfter);
+            }
+            sleep(seconds);
+        }
+    }
+
+    private static double parseSeconds(String value) {
+        try {
+            return value == null ? Double.POSITIVE_INFINITY : Double.parseDouble(value);
+        } catch (NumberFormatException e) {
+            return Double.POSITIVE_INFINITY;
+        }
+    }
+
+    private static void sleep(double seconds) {
+        try {
+            Thread.sleep((long) Math.ceil(seconds * 1000));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IdentityBrokerException("Interrupted while waiting for the Discord rate limit", e);
         }
     }
 
